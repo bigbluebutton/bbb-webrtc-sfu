@@ -1481,3 +1481,57 @@ describe('LiveKit recorder manager, heartbeat flap', () => {
     ]);
   });
 });
+
+describe('LiveKit recorder manager, failed starts', () => {
+  // Publishes a camera and lets the retry delay pass three times. The
+  // recorder fails the starts with `errors` in order, then repeats the
+  // last one.
+  const failStarts = async (t, errors) => {
+    const ctx = await createManager();
+    t.after(() => dispose(ctx.manager));
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    t.after(() => t.mock.timers.reset());
+    const pending = [...errors];
+    const reply = ctx.fake.client.onPublish;
+    ctx.fake.client.onPublish = (message) => {
+      if (message.id !== 'startRecording') return reply(message);
+      return ctx.fake.client.deliver({
+        id: 'startRecordingResponse',
+        recordingSessionId: message.recordingSessionId,
+        status: 'failed',
+        error: pending.length > 1 ? pending.shift() : pending[0],
+      });
+    };
+    ctx.manager._handleTrackPublished(trackEvent('camera'));
+    await settle(20);
+    for (let i = 0; i < 3; i += 1) {
+      t.mock.timers.tick(3000);
+      await settle(20);
+    }
+
+    return ctx;
+  };
+
+  const startsSent = (ctx) => ctx.fake.client.published
+    .filter((message) => message.id === 'startRecording').length;
+
+  it('retries a start the recorder fails with another error', async (t) => {
+    const ctx = await failStarts(t, ['Init failed']);
+
+    assert.equal(startsSent(ctx), 4);
+  });
+
+  it('does not retry a start the recorder fails with unsupported codec', async (t) => {
+    const ctx = await failStarts(t, ['unsupported codec']);
+
+    assert.equal(startsSent(ctx), 1);
+    assert.equal(ctx.manager._activeRecordings.has('TR_camera'), false);
+  });
+
+  it('stops retrying when the recorder fails a retry with unsupported codec', async (t) => {
+    const ctx = await failStarts(t, ['Init failed', 'unsupported codec']);
+
+    assert.equal(startsSent(ctx), 2);
+    assert.equal(ctx.manager._activeRecordings.has('TR_camera'), false);
+  });
+});
