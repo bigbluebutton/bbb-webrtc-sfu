@@ -69,6 +69,9 @@ const createFakeRecorder = ({
     stopFields: {},
     // When true, stopRecording gets no reply and the session stays held.
     silentStop: false,
+    // The fileName of startRecordingResponse: the full path of the file the
+    // recorder writes.
+    fileName: (requested) => `/var/lib/bbb-webrtc-recorder/${requested}`,
   };
 
   // The recorder frees a session id once it has sent its recordingStopped.
@@ -117,7 +120,7 @@ const createFakeRecorder = ({
           id: 'startRecordingResponse',
           recordingSessionId: message.recordingSessionId,
           status: 'ok',
-          fileName: message.fileName,
+          fileName: fake.fileName(message.fileName),
         });
         break;
       case 'stopRecording':

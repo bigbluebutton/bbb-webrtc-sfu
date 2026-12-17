@@ -411,6 +411,147 @@ describe('LiveKit recorder manager, recorder with mediaTimestamps', () => {
   });
 });
 
+describe('LiveKit recorder manager, file names', () => {
+  const requestedFileName = (ctx) => ctx.fake.client.published
+    .find((message) => message.id === 'startRecording').fileName;
+  const toMkv = (name) => `/var/lib/bbb-webrtc-recorder/${name.replace(/\.webm$/, '.mkv')}`;
+
+  for (const [source, startEvent, stopEvent] of [
+    ['camera', 'StartWebRTCShareEvent', 'StopWebRTCShareEvent'],
+    ['screen_share', 'StartWebRTCDesktopShareEvent', 'StopWebRTCDesktopShareEvent'],
+  ]) {
+    it(`writes the ${source} Start and Stop with the .mkv name the recorder returns`, async (t) => {
+      const ctx = await createManager(CAPABLE);
+      t.after(() => dispose(ctx.manager));
+      ctx.fake.fileName = toMkv;
+      const recording = await publishTrack(ctx, source);
+      const start = mediaTimes('mediaStart', 400);
+
+      ctx.fake.client.deliver(mediaStarted(recording.recordingSessionId, start));
+      ctx.fake.client.deliver(recorderStopped(recording.recordingSessionId, {
+        ...start,
+        ...mediaTimes('mediaEnd', 100),
+      }));
+      await settle();
+
+      const fileName = toMkv(requestedFileName(ctx));
+      assert.deepEqual(ctx.gateway.writes.map((write) => [write.eventName, write.filename]), [
+        [startEvent, fileName],
+        [stopEvent, fileName],
+      ]);
+    });
+  }
+
+  it('writes its own file name when startRecordingResponse has none', async (t) => {
+    const ctx = await createManager(CAPABLE);
+    t.after(() => dispose(ctx.manager));
+    ctx.fake.fileName = () => undefined;
+    const recording = await publishTrack(ctx, 'camera');
+
+    ctx.fake.client.deliver(mediaStarted(recording.recordingSessionId, mediaTimes('mediaStart', 400)));
+    await settle();
+
+    const [event] = ctx.gateway.events('StartWebRTCShareEvent');
+    assert.equal(event.filename, `/var/lib/bbb-webrtc-recorder/${requestedFileName(ctx)}`);
+  });
+
+  // A retry reuses the track's entry, which still has the first file's name.
+  it('writes the requested name of a retry whose startRecordingResponse has none', async (t) => {
+    const ctx = await createManager(CAPABLE);
+    t.after(() => dispose(ctx.manager));
+    ctx.fake.fileName = toMkv;
+    const first = { ...(await publishTrack(ctx, 'camera')) };
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    t.after(() => t.mock.timers.reset());
+    const start = mediaTimes('mediaStart', 400);
+    ctx.fake.client.deliver(mediaStarted(first.recordingSessionId, start));
+    ctx.fake.client.deliver(recorderStopped(first.recordingSessionId, {
+      ...start,
+      ...mediaTimes('mediaEnd', 100),
+      reason: 'closed',
+    }));
+    await settle(20);
+
+    ctx.fake.fileName = () => undefined;
+    t.mock.timers.tick(3000);
+    await settle(20);
+    const retry = ctx.manager._activeRecordings.get('TR_camera');
+    assert.notEqual(retry.recordingSessionId, first.recordingSessionId);
+    ctx.fake.client.deliver(mediaStarted(retry.recordingSessionId, mediaTimes('mediaStart', 100)));
+    await settle();
+
+    const [, retryFileName] = ctx.fake.client.published
+      .filter((message) => message.id === 'startRecording')
+      .map((message) => message.fileName);
+    assert.deepEqual(ctx.gateway.writes.map((write) => [write.eventName, write.filename]), [
+      ['StartWebRTCShareEvent', toMkv(requestedFileName(ctx))],
+      ['StopWebRTCShareEvent', toMkv(requestedFileName(ctx))],
+      ['StartWebRTCShareEvent', `/var/lib/bbb-webrtc-recorder/${retryFileName}`],
+    ]);
+  });
+
+  // The recorder answers a start before it handles a stop that came while
+  // the start was in progress.
+  it('writes the .mkv name when the stop is sent before startRecordingResponse', async (t) => {
+    const ctx = await createManager(CAPABLE);
+    t.after(() => dispose(ctx.manager));
+    const reply = ctx.fake.client.onPublish;
+    const held = [];
+    ctx.fake.client.onPublish = (message) => (['startRecording', 'stopRecording'].includes(message.id)
+      ? held.push(message) : reply(message));
+    ctx.manager._handleTrackPublished(trackEvent('camera'));
+    await waitFor(() => held.length === 1, { what: 'startRecording' });
+    unpublishTrack(ctx, 'camera');
+    await waitFor(() => held.length === 2, { what: 'stopRecording' });
+    const [{ recordingSessionId, fileName }] = held;
+
+    ctx.fake.client.deliver({
+      id: 'startRecordingResponse', recordingSessionId, status: 'ok', fileName: toMkv(fileName),
+    });
+    await settle();
+    ctx.fake.client.deliver(recorderStopped(recordingSessionId, {
+      ...mediaTimes('mediaStart', 400),
+      ...mediaTimes('mediaEnd', 100),
+    }));
+    await settle();
+
+    assert.deepEqual(ctx.gateway.writes.map((write) => [write.eventName, write.filename]), [
+      ['StartWebRTCShareEvent', toMkv(fileName)],
+      ['StopWebRTCShareEvent', toMkv(fileName)],
+    ]);
+  });
+
+  // node_redis emits every message of one socket read before the start's
+  // await resumes.
+  for (const message of ['recordingMediaStarted', 'recordingStopped']) {
+    it(`writes the .mkv name when ${message} comes in the read of startRecordingResponse`, async (t) => {
+      const ctx = await createManager(CAPABLE);
+      t.after(() => dispose(ctx.manager));
+      ctx.fake.fileName = toMkv;
+      const start = mediaTimes('mediaStart', 400);
+      const stopped = (id) => recorderStopped(id, { ...start, ...mediaTimes('mediaEnd', 100) });
+      const reply = ctx.fake.client.onPublish;
+      ctx.fake.client.onPublish = (request) => {
+        reply(request);
+        if (request.id !== 'startRecording') return;
+        const id = request.recordingSessionId;
+        ctx.fake.client.deliver(message === 'recordingStopped' ? stopped(id) : mediaStarted(id, start));
+      };
+      const recording = await publishTrack(ctx, 'camera');
+      if (message === 'recordingMediaStarted') {
+        ctx.fake.client.deliver(stopped(recording.recordingSessionId));
+      }
+      await settle();
+
+      const fileName = toMkv(requestedFileName(ctx));
+      assert.deepEqual(ctx.gateway.writes.map((write) => [write.eventName, write.filename]), [
+        ['StartWebRTCShareEvent', fileName],
+        ['StopWebRTCShareEvent', fileName],
+      ]);
+    });
+  }
+});
+
 describe('LiveKit recorder manager, resynced recordings', () => {
   const RESYNCED_TRACK = 'TR_resynced';
   const remoteRecording = (fields = {}) => listedRecording({
@@ -429,22 +570,26 @@ describe('LiveKit recorder manager, resynced recordings', () => {
   };
 
   // A resynced recording's Start was written before the resync.
-  it('writes only the Stop when the recorder stops a resynced recording', async (t) => {
-    const start = mediaTimes('mediaStart', 5000);
-    const ctx = await createResynced({ startTimeUTC: start.mediaStartUTC, ...start });
-    t.after(() => dispose(ctx.manager));
-    const end = mediaTimes('mediaEnd', 100);
+  for (const extension of ['.webm', '.mkv']) {
+    it(`writes only the Stop when the recorder stops a resynced ${extension} recording`, async (t) => {
+      const start = mediaTimes('mediaStart', 5000);
+      const fileName = `/var/lib/bbb-webrtc-recorder/recordings/${MEETING_ID}/camera-x${extension}`;
+      const ctx = await createResynced({ startTimeUTC: start.mediaStartUTC, ...start, fileName });
+      t.after(() => dispose(ctx.manager));
+      const end = mediaTimes('mediaEnd', 100);
 
-    ctx.fake.client.deliver(mediaStarted('resynced-session', start));
-    ctx.fake.client.deliver(flowing('resynced-session'));
-    ctx.fake.client.deliver(recorderStopped('resynced-session', { ...start, ...end }));
-    await settle();
+      ctx.fake.client.deliver(mediaStarted('resynced-session', start));
+      ctx.fake.client.deliver(flowing('resynced-session'));
+      ctx.fake.client.deliver(recorderStopped('resynced-session', { ...start, ...end }));
+      await settle();
 
-    assert.deepEqual(ctx.gateway.writes.map((write) => [write.eventName, write.timestamp]), [
-      ['StopWebRTCShareEvent', end.mediaEndHR],
-    ]);
-    assert.equal(ctx.manager._activeRecordings.has(RESYNCED_TRACK), false);
-  });
+      assert.deepEqual(ctx.gateway.writes
+        .map((write) => [write.eventName, write.timestamp, write.filename]), [
+        ['StopWebRTCShareEvent', end.mediaEndHR, fileName],
+      ]);
+      assert.equal(ctx.manager._activeRecordings.has(RESYNCED_TRACK), false);
+    });
+  }
 
   // The session listener writes the Stop from the recorder's reply. With no
   // listener left, stopRecording writes it.
@@ -715,25 +860,27 @@ describe('LiveKit recorder manager, files of one track', () => {
   });
 
   // The recorder can list an earlier file of the track that is still closing.
-  for (const order of ['earlier', 'newer']) {
-    it(`keeps the newest file of a track after an SFU restart, ${order} file listed first`, async (t) => {
-      const file = (recordingSessionId, start) => listedRecording({
-        recordingSessionId,
-        filename: `/var/lib/bbb-webrtc-recorder/recordings/${MEETING_ID}/camera-${USER_ID}-TR_camera-${start}.webm`,
-        trackId: 'TR_camera',
-        trackSource: 'camera',
-      });
-      const files = [file('earlier', 1000), file('newer', 2000)];
-      if (order === 'newer') files.reverse();
-      const ctx = await createManager({ recordings: files });
-      t.after(() => dispose(ctx.manager));
-      await waitFor(() => ctx.manager._activeRecordings.has('TR_camera'), { what: 'resync' });
-      await settle();
+  for (const extension of ['.webm', '.mkv']) {
+    for (const order of ['earlier', 'newer']) {
+      it(`keeps the newest ${extension} file of a track after an SFU restart, ${order} file listed first`, async (t) => {
+        const file = (recordingSessionId, start) => listedRecording({
+          recordingSessionId,
+          filename: `/var/lib/bbb-webrtc-recorder/recordings/${MEETING_ID}/camera-${USER_ID}-TR_camera-${start}${extension}`,
+          trackId: 'TR_camera',
+          trackSource: 'camera',
+        });
+        const files = [file('earlier', 1000), file('newer', 2000)];
+        if (order === 'newer') files.reverse();
+        const ctx = await createManager({ recordings: files });
+        t.after(() => dispose(ctx.manager));
+        await waitFor(() => ctx.manager._activeRecordings.has('TR_camera'), { what: 'resync' });
+        await settle();
 
-      assert.equal(ctx.manager._activeRecordings.get('TR_camera').recordingSessionId, 'newer');
-      assert.deepEqual(ctx.fake.client.published.filter((message) => message.id === 'stopRecording')
-        .map((message) => message.recordingSessionId), ['earlier']);
-    });
+        assert.equal(ctx.manager._activeRecordings.get('TR_camera').recordingSessionId, 'newer');
+        assert.deepEqual(ctx.fake.client.published.filter((message) => message.id === 'stopRecording')
+          .map((message) => message.recordingSessionId), ['earlier']);
+      });
+    }
   }
 });
 
@@ -1203,5 +1350,134 @@ describe('LiveKit recorder manager, heartbeat flap', () => {
     await settle();
 
     assert.equal(ctx.gateway.events('AudioTrackPublishedEvent').length, 1);
+  });
+
+  // The recorder holds the start's reply while it joins the room. It has not
+  // picked the file's format yet, so a flap's getRecordings in that time lists
+  // the requested .webm name.
+  const holdStartThenFlap = async (ctx) => {
+    const reply = ctx.fake.client.onPublish;
+    let held = null;
+    ctx.fake.client.onPublish = (message) => {
+      if (message.id !== 'startRecording' || held) return reply(message);
+      held = message;
+      ctx.fake.sessions.add(message.recordingSessionId);
+      return undefined;
+    };
+    ctx.manager._handleTrackPublished(trackEvent('camera'));
+    await waitFor(() => held, { what: 'startRecording' });
+    await settle();
+    const recording = ctx.manager._activeRecordings.get('TR_camera');
+    ctx.fake.client.recorderInstanceId = null;
+    ctx.fake.recordings = [listedRecording(recording)];
+
+    return held;
+  };
+
+  const toMkv = (name) => `/var/lib/bbb-webrtc-recorder/${name.replace(/\.webm$/, '.mkv')}`;
+
+  const replyAndRecord = async (ctx, held, fileName) => {
+    if (fileName) {
+      ctx.fake.client.deliver({
+        id: 'startRecordingResponse', recordingSessionId: held.recordingSessionId, status: 'ok', fileName,
+      });
+      await settle();
+    }
+    const start = mediaTimes('mediaStart', 400);
+    ctx.fake.client.deliver(mediaStarted(held.recordingSessionId, start));
+    ctx.fake.client.deliver(recorderStopped(held.recordingSessionId, {
+      ...start,
+      ...mediaTimes('mediaEnd', 100),
+    }));
+    await settle();
+  };
+
+  it('writes the .mkv name when the start is answered after a flap resynced it', async (t) => {
+    const ctx = await createManager(CAPABLE);
+    t.after(() => dispose(ctx.manager));
+    const held = await holdStartThenFlap(ctx);
+
+    ctx.fake.client.deliver({ id: 'recorderStatus', instanceId: 'recorder-1', ...CAPABLE });
+    await waitFor(() => ctx.manager._activeRecordings.has('TR_camera'), { what: 'resync' });
+    await settle();
+    await replyAndRecord(ctx, held, toMkv(held.fileName));
+
+    assert.deepEqual(ctx.gateway.writes.map((write) => [write.eventName, write.filename]), [
+      ['StartWebRTCShareEvent', toMkv(held.fileName)],
+      ['StopWebRTCShareEvent', toMkv(held.fileName)],
+    ]);
+  });
+
+  it('writes the .mkv name when the start is answered while the resync waits for the recording status', async (t) => {
+    const ctx = await createManager(CAPABLE);
+    t.after(() => dispose(ctx.manager));
+    const held = await holdStartThenFlap(ctx);
+    const statusRequests = [];
+    ctx.gateway.publish = (message) => statusRequests.push(message);
+
+    ctx.fake.client.deliver({ id: 'recorderStatus', instanceId: 'recorder-1', ...CAPABLE });
+    await waitFor(() => statusRequests.length === 1, { what: 'recording status request' });
+    ctx.fake.client.deliver({
+      id: 'startRecordingResponse',
+      recordingSessionId: held.recordingSessionId,
+      status: 'ok',
+      fileName: toMkv(held.fileName),
+    });
+    await settle();
+    delete ctx.gateway.publish;
+    statusRequests.forEach((message) => ctx.gateway.publish(message));
+    await waitFor(() => ctx.manager._activeRecordings.has('TR_camera'), { what: 'resync' });
+    await settle();
+    await replyAndRecord(ctx, held);
+
+    assert.deepEqual(ctx.gateway.writes.map((write) => [write.eventName, write.filename]), [
+      ['StartWebRTCShareEvent', toMkv(held.fileName)],
+      ['StopWebRTCShareEvent', toMkv(held.fileName)],
+    ]);
+  });
+
+  // A retry reuses the track's entry, which has the name the recorder
+  // returned for the first file. getRecordings lists the retry after the
+  // recorder picks its format.
+  it('writes the listed name of a retry that a flap resynced before its reply', async (t) => {
+    const ctx = await createManager(CAPABLE);
+    t.after(() => dispose(ctx.manager));
+    ctx.fake.fileName = () => '/var/lib/bbb-webrtc-recorder/first.mkv';
+    const first = await publishTrack(ctx, 'camera');
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    t.after(() => t.mock.timers.reset());
+    const start = mediaTimes('mediaStart', 400);
+    ctx.fake.client.deliver(mediaStarted(first.recordingSessionId, start));
+    ctx.fake.client.deliver(recorderStopped(first.recordingSessionId, {
+      ...start,
+      ...mediaTimes('mediaEnd', 100),
+      reason: 'closed',
+    }));
+    await settle(20);
+
+    const reply = ctx.fake.client.onPublish;
+    let held = null;
+    ctx.fake.client.onPublish = (message) => {
+      if (message.id !== 'startRecording' || held) return reply(message);
+      held = message;
+      ctx.fake.sessions.add(message.recordingSessionId);
+      return undefined;
+    };
+    t.mock.timers.tick(3000);
+    await settle(20);
+    assert.ok(held, 'the retry is sent');
+    const retry = ctx.manager._activeRecordings.get('TR_camera');
+    ctx.fake.client.recorderInstanceId = null;
+    ctx.fake.recordings = [listedRecording(retry, { fileName: toMkv(held.fileName) })];
+    ctx.fake.client.deliver({ id: 'recorderStatus', instanceId: 'recorder-1', ...CAPABLE });
+    await settle(20);
+    await replyAndRecord(ctx, held);
+
+    assert.deepEqual(ctx.gateway.writes.map((write) => [write.eventName, write.filename]), [
+      ['StartWebRTCShareEvent', '/var/lib/bbb-webrtc-recorder/first.mkv'],
+      ['StopWebRTCShareEvent', '/var/lib/bbb-webrtc-recorder/first.mkv'],
+      ['StartWebRTCShareEvent', toMkv(held.fileName)],
+      ['StopWebRTCShareEvent', toMkv(held.fileName)],
+    ]);
   });
 });

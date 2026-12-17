@@ -23,6 +23,7 @@ const sessionListeners = (client) => [
   'recordingStopped',
   'recordingRtpStatusChanged',
   'recordingMediaStarted',
+  'recordingFileName',
 ].map((id) => client.listenerCount(`${id}:${SESSION}`));
 
 describe('BBBWebRTCRecorder capabilities', () => {
@@ -79,7 +80,7 @@ describe('BBBWebRTCRecorder session messages', () => {
 
     client.deliver({ id: 'recordingStopped', recordingSessionId: SESSION, reason: 'closed' });
 
-    assert.deepEqual(sessionListeners(client), [0, 0, 0]);
+    assert.deepEqual(sessionListeners(client), [0, 0, 0, 0]);
   });
 
   it('resolves stopRecording with the whole recordingStopped payload', async () => {
@@ -108,7 +109,25 @@ describe('BBBWebRTCRecorder session messages', () => {
     await settle();
 
     await assert.rejects(client.stopRecording(SESSION), /timeout/);
-    assert.deepEqual(sessionListeners(client), [0, 0, 0]);
+    assert.deepEqual(sessionListeners(client), [0, 0, 0, 0]);
+  });
+
+  it('passes the file name of a start answered after its stop to the session handler', async () => {
+    const client = connectedClient();
+    const names = [];
+    startLiveKit(client, { fileNameHdlr: ({ fileName }) => names.push(fileName) }).catch(() => {});
+    await settle();
+    const stopped = client.stopRecording(SESSION);
+    await settle();
+
+    client.deliver({
+      id: 'startRecordingResponse', recordingSessionId: SESSION, status: 'ok', fileName: '/r/f.mkv',
+    });
+    client.deliver({ id: 'recordingStopped', recordingSessionId: SESSION, reason: 'stopped' });
+    await stopped;
+
+    assert.deepEqual(names, ['/r/f.mkv']);
+    assert.deepEqual(sessionListeners(client), [0, 0, 0, 0]);
   });
 
   it('drops every listener of a detached session, those of a start with no reply included', async () => {
@@ -120,7 +139,7 @@ describe('BBBWebRTCRecorder session messages', () => {
     client.detachSession(SESSION);
 
     assert.equal(client.listenerCount(`startRecordingResponse:${SESSION}`), 0);
-    assert.deepEqual(sessionListeners(client), [0, 0, 0]);
+    assert.deepEqual(sessionListeners(client), [0, 0, 0, 0]);
   });
 });
 
@@ -140,7 +159,7 @@ describe('BBBWebRTCRecorder attachSession', () => {
     client.deliver({ id: 'recordingStopped', recordingSessionId: SESSION, reason: 'closed' });
 
     assert.deepEqual(calls, [['rtp', 'flowing'], ['media', 2], ['stopped', 'closed']]);
-    assert.deepEqual(sessionListeners(client), [0, 0, 0]);
+    assert.deepEqual(sessionListeners(client), [0, 0, 0, 0]);
   });
 
   it('adds only the handlers a session lacks', async () => {
@@ -158,6 +177,6 @@ describe('BBBWebRTCRecorder attachSession', () => {
       mediaStartedHdlr: () => {},
     });
 
-    assert.deepEqual(sessionListeners(client), [1, 1, 1]);
+    assert.deepEqual(sessionListeners(client), [1, 1, 1, 1]);
   });
 });
