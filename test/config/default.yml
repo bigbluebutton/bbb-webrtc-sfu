@@ -13,6 +13,7 @@ bbbWebrtcRecorder:
     subscribe: from-bbb-webrtc-recorder-test
     publish: to-bbb-webrtc-recorder-test
   heartbeatInterval: 0
+permissionProbes: false
 prometheus:
   enabled: false
   livekit:
