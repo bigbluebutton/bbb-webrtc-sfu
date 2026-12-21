@@ -6,6 +6,22 @@ Final releases will consolidate all intermediate changes in chronological order.
 
 For previous changes, see the [release notes](https://github.com/bigbluebutton/bbb-webrtc-sfu/releases).
 
+### v2.27.0
+
+* fix(livekit): write the recorder's file name in recording events
+* fix(livekit): do not retry a start refused for an unsupported codec
+* fix(livekit): answer 401 to a webhook that fails authentication
+* fix(livekit): guarantee voiceConf in the microphone unpublish event
+* build: livekit-server-sdk@2.21.0 (up from 2.19.1)
+* build: @livekit/rtc-node@1.2.4 (up from 1.1.0)
+* build: @livekit/protocol@1.56.0 (up from 1.51.0)
+* build: ws@8.23.4 (up from 8.21.0)
+* build: js-yaml@4.3.3 (up from 4.3.2)
+* build: bump actions/setup-node to 7.2.0
+* chore: npm audit fix
+* test(livekit): cover the recorder's file name in recording events
+* test(livekit): cover a start refused for an unsupported codec
+
 ### v2.26.0
 
 * feat: support media timestamps in the bbb-webrtc-recorder client
